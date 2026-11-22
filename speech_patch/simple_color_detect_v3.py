@@ -13,6 +13,8 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
 from interfaces.msg import ColorsInfo, ColorInfo
+# Le champ angle peut être entier ou réel selon la version du paquet interfaces
+ANGLE_TYPE = float if 'float' in ColorInfo.get_fields_and_field_types().get('angle', '') else int
 from cv_bridge import CvBridge
 
 import time
@@ -74,30 +76,37 @@ class SimpleColorDetectV3(Node):
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
             contours, _ = cv2.findContours(
                 mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if contours:
-                largest = max(contours, key=cv2.contourArea)
-                area = cv2.contourArea(largest)
-                if area >= self.min_area:
-                    M = cv2.moments(largest)
-                    if M['m00'] != 0:
-                        cx = int(M['m10'] / M['m00'])
-                        cy = int(M['m01'] / M['m00'])
-                        x, y, w, h = cv2.boundingRect(largest)
-                        scale_x = DEPTH_WIDTH / max(1, self._frame_w)
-                        scale_y = DEPTH_HEIGHT / max(1, self._frame_h)
-                        info = ColorInfo()
-                        info.color = 'red'
-                        info.x = int(cx * scale_x)
-                        info.y = int(cy * scale_y)
-                        info.width = int(w * scale_x)
-                        info.height = int(h * scale_y)
-                        info.radius = int(max(info.width, info.height) / 2)
-                        info.angle = 0
-                        msg.data = [info]
-                        self.get_logger().info(
-                            'Rouge: depth(' + str(info.x) + ',' + str(info.y) + ') ' +
-                            str(info.width) + 'x' + str(info.height),
-                            throttle_duration_sec=2)
+            # 22/11 : jusqu'à 3 taches rouges, de la plus grosse à la plus petite (avant :
+            # la plus grosse seulement -> un gros objet rouge masquait le cube) ; angle =
+            # orientation du cube dans l'image (minAreaRect), en degrés dans [-45, 45[.
+            gros = sorted((c for c in contours if cv2.contourArea(c) >= self.min_area),
+                          key=cv2.contourArea, reverse=True)[:3]
+            scale_x = DEPTH_WIDTH / max(1, self._frame_w)
+            scale_y = DEPTH_HEIGHT / max(1, self._frame_h)
+            for c in gros:
+                M = cv2.moments(c)
+                if M['m00'] == 0:
+                    continue
+                cx = M['m10'] / M['m00']
+                cy = M['m01'] / M['m00']
+                x, y, w, h = cv2.boundingRect(c)
+                ang = cv2.minAreaRect(c)[2] % 90.0
+                if ang >= 45.0:
+                    ang -= 90.0
+                info = ColorInfo()
+                info.color = 'red'
+                info.x = int(cx * scale_x)
+                info.y = int(cy * scale_y)
+                info.width = int(w * scale_x)
+                info.height = int(h * scale_y)
+                info.radius = int(max(info.width, info.height) / 2)
+                info.angle = ANGLE_TYPE(round(ang))
+                msg.data.append(info)
+            if msg.data:
+                i0 = msg.data[0]
+                self.get_logger().info(
+                    f'Rouge: depth({i0.x},{i0.y}) {i0.width}x{i0.height} angle {i0.angle}'
+                    f' ({len(msg.data)} tache(s))', throttle_duration_sec=2)
         # Publie TOUJOURS (cube vu -> data remplie, cube absent -> data [])
         self.info_pub.publish(msg)
 
