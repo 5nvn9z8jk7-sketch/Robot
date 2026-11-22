@@ -69,7 +69,8 @@ class TeachPickV6(Node):
     def _color_cb(self, msg):
         if not self._collecting:
             return
-        for c in msg.data:
+        # la détection envoie jusqu'à 3 taches, la plus grosse d'abord
+        for c in msg.data[:1]:
             if c.color == 'red' and c.width * c.height > 0:
                 self._samples.append((c.x, c.y, c.width, c.height))
                 break  # premier cube rouge seulement

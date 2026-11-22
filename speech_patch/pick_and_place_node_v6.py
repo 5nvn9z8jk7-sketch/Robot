@@ -80,6 +80,13 @@ SURVOL_VITESSE = 0.03      # m/s
 SURVOL_GAIN_INIT = 3000.0  # px/m, corrigé après chaque pas
 SURVOL_ITER = 50
 SURVOL_RECHERCHE_PAS = 0.02
+# Alignement de la pince sur les faces du cube (22/11) : rotation du poignet (moteur 5)
+# mesurée en boucle — la caméra tourne avec la pince, on vérifie l'effet d'un petit
+# essai de rotation avant de tourner pour de bon.
+SERVO_ROT = 5
+ROT_SONDE = 40            # unités (~10°)
+ROT_MAX = 200             # ±200 unités (~±48°) autour de la position apprise
+ANGLE_MIN_DEG = 6         # en dessous : pas de rotation
 RETOUR_PX = 50            # y équivalent à moins de 50 px (~2 cm) du but -> poignet en regard
 MAX_LOST = 3           # itérations consécutives sans cube avant abandon
 TURN_DEADZONE = 0.02   # rad
@@ -521,6 +528,47 @@ class PickAndPlaceV6(Node):
             fait = abs(dist)
         return math.copysign(fait, dist)
 
+    def _angle_cube(self, n=5):
+        """Médiane de l'angle du cube (degrés, [-45, 45[), None si pas vu."""
+        a = []
+        for _ in range(n):
+            c = self._get_red_cube(timeout=0.8)
+            if c is not None:
+                a.append(float(c.angle))
+        if len(a) < 3:
+            return None
+        return sorted(a)[len(a) // 2]
+
+    def _aligner_pince(self, base):
+        """Retourne la position du moteur 5 qui met la pince dans l'axe du cube."""
+        a0 = self._angle_cube()
+        if a0 is None:
+            self.get_logger().warn('  Alignement : angle du cube illisible, pince non tournée')
+            return base
+        if abs(a0) < ANGLE_MIN_DEG:
+            self.get_logger().info(f'  Alignement : cube droit ({a0:+.0f}°)')
+            return base
+        self._move_servos({SERVO_ROT: base + ROT_SONDE}, 0.4)
+        time.sleep(COLOR_SETTLE_S)
+        a1 = self._angle_cube()
+        if a1 is None:
+            self._move_servos({SERVO_ROT: base}, 0.4)
+            self.get_logger().warn('  Alignement : cube perdu pendant l\'essai, pince non tournée')
+            return base
+        d = (a1 - a0 + 45.0) % 90.0 - 45.0          # écart ramené dans [-45, 45[
+        k = d / ROT_SONDE                             # degrés d'image par unité moteur
+        if not 0.1 <= abs(k) <= 0.6:
+            self._move_servos({SERVO_ROT: base}, 0.4)
+            self.get_logger().warn(f'  Alignement : effet de la rotation incohérent '
+                                   f'({a0:+.0f}° -> {a1:+.0f}°), pince non tournée')
+            return base
+        cible = int(round(base - a0 / k))
+        cible = max(base - ROT_MAX, min(base + ROT_MAX, cible))
+        self.get_logger().info(f'  Alignement : cube à {a0:+.0f}°, poignet {base} -> {cible} '
+                               f'(k={k:+.2f}°/unité)')
+        self._move_servos({SERVO_ROT: cible}, 0.5)
+        return cible
+
     def _phase_survol(self, calib):
         """Bras en survol ; cube amené à (survol_x, survol_y) ; True = pince au-dessus."""
         pose = {int(k): v for k, v in calib[pick_calib.KEY_SURVOL].items()}
@@ -753,8 +801,10 @@ class PickAndPlaceV6(Node):
         self.get_logger().warn('⏱️ Positionnement: max iterations')
         return False
 
-    def _grip(self, calib):
+    def _grip(self, calib, rotation=None):
         servo_down = {int(k): v for k, v in calib[pick_calib.KEY_SERVO].items()}
+        if rotation is not None:
+            servo_down[SERVO_ROT] = int(rotation)
         arm_up = {int(k): v for k, v in calib.get(pick_calib.KEY_ARM_UP,
                                                    pick_calib.DEFAULT_UP).items()}
         gripper_open = int(calib.get(pick_calib.KEY_GRIPPER_OPEN,
@@ -849,7 +899,10 @@ class PickAndPlaceV6(Node):
                     self.get_logger().info(f'Survol : correction finale {corr*100:+.1f} cm')
                     self._deplacer(corr, 0.0)
                 extra = 0.0
+                rotation = self._aligner_pince(
+                    int(calib[pick_calib.KEY_SERVO].get(str(SERVO_ROT), 500)))
             else:
+                rotation = None
                 # Ancien mode : avance à l'aveugle référence -> point de prise
                 extra = float(calib.get(pick_calib.KEY_EXTRA, 0.0))
             if extra > 0.005:
@@ -861,7 +914,7 @@ class PickAndPlaceV6(Node):
                 return
 
             self._say("J'y vais !")  # pas « attrape »/« cube »: le micro pourrait relancer la séquence
-            if not self._grip(calib):
+            if not self._grip(calib, rotation):
                 self._say("Arrêt.")
                 return
             self._say("Voilà, c'est fait !")
